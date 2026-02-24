@@ -1,0 +1,12 @@
+[package]
+name = "pdf_gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pdf_core = { path = "../pdf_core" }
+iced.workspace = true
+tokio.workspace = true
+log.workspace = true
+anyhow.workspace = true
+rfd = "0.14"

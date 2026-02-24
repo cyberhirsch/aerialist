@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "pdf_core",
+    "pdf_cli",
+    "pdf_gui",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 'z'     # Optimize for size.
+lto = true          # Enable Link Time Optimization
+codegen-units = 1   # Reduce number of codegen units to increase optimizations.
+panic = 'abort'     # Abort on panic
+strip = true        # Strip symbols from binary*
+
+[workspace.dependencies]
+interprocess = "1.2.1"
+clap = { version = "4.4", features = ["derive"] }
+iced = { version = "0.10", features = ["wgpu", "image"] }
+bindgen = "0.69"
+mupdf = "0.4.0" # We might use this as a base or just go full bindgen as per Directive E
+log = "0.4"
+env_logger = "0.10"
+tokio = { version = "1.32", features = ["full"] }
+async-trait = "0.1"
+anyhow = "1.0"
+thiserror = "1.0"

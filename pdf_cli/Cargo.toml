@@ -1,0 +1,12 @@
+[package]
+name = "pdf_cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pdf_core = { path = "../pdf_core" }
+clap.workspace = true
+interprocess.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
