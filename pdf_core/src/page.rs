@@ -14,7 +14,7 @@ use crate::{
     fz_new_output_with_buffer, fz_print_stext_page_as_text, fz_drop_output,
     fz_new_buffer, fz_drop_buffer, fz_buffer_storage,
     fz_font_name, fz_font, fz_stext_block, fz_stext_line, fz_stext_char,
-    fz_rect, fz_bound_page, 
+    fz_rect, fz_bound_page, fz_search_stext_page, fz_quad,
     pdf_page_from_fz_page, pdf_first_widget, pdf_next_widget, pdf_annot_rect, pdf_annot_field_label,
 };
 
@@ -40,6 +40,14 @@ pub struct TextMetadata {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +110,7 @@ impl<'a> PdfPage<'a> {
     }
 
     /// Renders the page to an RGBA buffer, dynamically applying interactive transformations.
-    pub fn render_to_rgba(&self, zoom_scale: f32, actions: &[PdfAction]) -> Result<ImageBuffer> {
+    pub fn render_to_rgba(&self, zoom_scale: f32, actions: &[PdfAction], highlights: &[SearchHit]) -> Result<ImageBuffer> {
         unsafe {
             let mut total_rotation = 0.0;
             
@@ -184,6 +192,27 @@ impl<'a> PdfPage<'a> {
             }
 
             fz_drop_pixmap(self.ctx.ctx, pixmap);
+
+            // Apply Search Highlights (Yellow semi-transparent overlay)
+            for hit in highlights {
+                let rx = (hit.x0 * zoom_scale) as u32;
+                let ry = (hit.y0 * zoom_scale) as u32;
+                let rw = ((hit.x1 - hit.x0) * zoom_scale) as u32;
+                let rh = ((hit.y1 - hit.y0) * zoom_scale) as u32;
+
+                for y_pixel in ry..(ry + rh) {
+                    if y_pixel >= height { continue; }
+                    for x_pixel in rx..(rx + rw) {
+                        if x_pixel >= width { continue; }
+                        let idx = (y_pixel * stride + x_pixel * components) as usize;
+                        if idx + 2 < data.len() {
+                            // Simple additive blending for yellow
+                            data[idx] = data[idx].saturating_add(100).min(255); // More Red
+                            data[idx+1] = data[idx+1].saturating_add(100).min(255); // More Green
+                        }
+                    }
+                }
+            }
 
             Ok(ImageBuffer {
                 width,
@@ -289,6 +318,44 @@ impl<'a> PdfPage<'a> {
 
             fz_drop_stext_page(self.ctx.ctx, stext);
             Ok(None)
+        }
+    }
+
+    /// Searches for text on the page and returns a list of hit rectangles.
+    pub fn search_text(&self, needle: &str) -> Result<Vec<SearchHit>> {
+        unsafe {
+            let stext = fz_new_stext_page_from_page(self.ctx.ctx, self.page, std::ptr::null());
+            if stext.is_null() {
+                return Err(anyhow!("Failed to create stext page"));
+            }
+
+            let needle_c = std::ffi::CString::new(needle)?;
+            let mut quads = vec![std::mem::zeroed::<fz_quad>(); 512];
+            let mut hit_mark: i32 = 0;
+            
+            let n = fz_search_stext_page(
+                self.ctx.ctx, 
+                stext, 
+                needle_c.as_ptr(), 
+                &mut hit_mark, 
+                quads.as_mut_ptr(), 
+                quads.len() as i32
+            );
+            
+            fz_drop_stext_page(self.ctx.ctx, stext);
+            
+            let mut results = Vec::new();
+            for i in 0..n as usize {
+                let q = quads[i];
+                results.push(SearchHit {
+                    x0: q.ul.x.min(q.ll.x).min(q.ur.x).min(q.lr.x),
+                    y0: q.ul.y.min(q.ur.y).min(q.ll.y).min(q.lr.y),
+                    x1: q.ul.x.max(q.ll.x).max(q.ur.x).max(q.lr.x),
+                    y1: q.ul.y.max(q.ur.y).max(q.ll.y).max(q.lr.y),
+                });
+            }
+            
+            Ok(results)
         }
     }
 }

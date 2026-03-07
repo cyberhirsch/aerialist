@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use tokio::sync::{mpsc, oneshot};
 
-use pdf_core::{PdfContext, PdfDocument, PdfPage, page::{TextMetadata, PdfWidget}};
+use pdf_core::{PdfContext, PdfDocument, PdfPage, page::{TextMetadata, PdfWidget, SearchHit}};
 use pdf_core::page::ImageBuffer;
 
 pub enum PdfWorkerCommand {
@@ -13,6 +13,7 @@ pub enum PdfWorkerCommand {
         page_num: i32,
         zoom: f32,
         actions: Vec<pdf_core::action::PdfAction>,
+        highlights: Vec<SearchHit>,
         reply: oneshot::Sender<Result<ImageBuffer, String>>,
     },
     ExportDocument {
@@ -40,6 +41,11 @@ pub enum PdfWorkerCommand {
     AppendImage {
         path: PathBuf,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    SearchPage {
+        page_num: i32,
+        needle: String,
+        reply: oneshot::Sender<Result<Vec<SearchHit>, String>>,
     },
 }
 
@@ -82,14 +88,14 @@ pub fn start_pdf_worker() -> mpsc::Sender<PdfWorkerCommand> {
                         }
                     }
                 }
-                PdfWorkerCommand::RenderPage { page_num, zoom, actions, reply } => {
+                PdfWorkerCommand::RenderPage { page_num, zoom, actions, highlights, reply } => {
                     if let Some(path) = &current_doc_path {
                         let doc_res = PdfDocument::open(&ctx, path);
                         if let Ok(doc) = doc_res {
                             let page_res = PdfPage::load(&doc, page_num);
                             match page_res {
                                 Ok(page) => {
-                                    match page.render_to_rgba(zoom, &actions) {
+                                    match page.render_to_rgba(zoom, &actions, &highlights) {
                                         Ok(img) => { let _ = reply.send(Ok(img)); }
                                         Err(e) => { let _ = reply.send(Err(e.to_string())); }
                                     }
@@ -210,6 +216,27 @@ pub fn start_pdf_worker() -> mpsc::Sender<PdfWorkerCommand> {
                             Ok(_) => { let _ = reply.send(Ok(())); }
                             Err(e) => { let _ = reply.send(Err(e.to_string())); }
                         }
+                    }
+                }
+                PdfWorkerCommand::SearchPage { page_num, needle, reply } => {
+                     if let Some(path) = &current_doc_path {
+                        let doc_res = PdfDocument::open(&ctx, path);
+                        if let Ok(doc) = doc_res {
+                            let page_res = PdfPage::load(&doc, page_num);
+                            match page_res {
+                                Ok(page) => {
+                                    match page.search_text(&needle) {
+                                        Ok(hits) => { let _ = reply.send(Ok(hits)); }
+                                        Err(e) => { let _ = reply.send(Err(e.to_string())); }
+                                    }
+                                }
+                                Err(e) => { let _ = reply.send(Err(e.to_string())); }
+                            }
+                        } else {
+                            let _ = reply.send(Err("Failed to open document".to_string()));
+                        }
+                    } else {
+                        let _ = reply.send(Err("No document loaded".to_string()));
                     }
                 }
             }

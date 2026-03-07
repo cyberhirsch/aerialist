@@ -56,7 +56,7 @@
     - [x] First / Last Page (Functional)
     - [x] Prev / Next Page (Functional)
     - [x] Page jump / indicator (Functional)
-    - [x] Search (UI only)
+    - [x] Search (Functional - Engine + UI)
 - [x] Canvas & Hardware Controls
     - [x] Image buffer container
     - [x] Ctrl+Scroll Zoom
@@ -71,7 +71,7 @@
     - [x] Smart Property Bar (Functional Capture)
 - [/] Side Menu Top: Forms & Signatures
     - [ ] Forms (Highlight, Draw Sig, Load Sig, Digital Cert, Flatten - UI only)
-    - [x] Fill Form (Functional Detection & Selection)
+    - [x] Fill Form (Functional Detection & Selection + Sidebar Input)
 - [/] Side Menu Top: Utility
     - [x] Compress / Append (Compress Functional)
     - [x] Scan Document (WIA Integration)

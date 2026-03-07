@@ -9,7 +9,7 @@ use pdf_core::page::ImageBuffer;
 
 mod worker;
 use worker::{start_pdf_worker, PdfWorkerCommand};
-use pdf_core::page::{TextMetadata, PdfWidget};
+use pdf_core::page::{TextMetadata, PdfWidget, SearchHit};
 
 // Custom button style to make sure they are visible on dark themes
 struct ToolbarButton;
@@ -102,12 +102,21 @@ struct PdfApp {
     scroll_viewport: Option<iced::widget::scrollable::Viewport>,
     page_input: String,
     detected_widgets: Vec<PdfWidget>,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    active_form_field: Option<String>,
+    active_form_value: String,
+    selection_start: Option<iced::Point>,
+    selection_end: Option<iced::Point>,
+    is_selecting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UIMode {
     Pan,
     Select,
+    Redact,
+    Replace,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +156,13 @@ enum Message {
     TriggerScan,
     ScanCompleted(PathBuf),
     OpenRecent(PathBuf),
+    SearchInputChanged(String),
+    TriggerSearch,
+    SearchResultsReceived(Result<Vec<SearchHit>, String>),
+    FormValueChanged(String),
+    SelectFormField(String),
+    ConfirmRedaction,
+    ClearSelection,
 }
 
 impl Application for PdfApp {
@@ -186,6 +202,13 @@ impl Application for PdfApp {
             scroll_viewport: None,
             page_input: "1".to_string(),
             detected_widgets: Vec::new(),
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            active_form_field: None,
+            active_form_value: String::new(),
+            selection_start: None,
+            selection_end: None,
+            is_selecting: false,
         };
 
         let cmd = match path_opt {
@@ -296,13 +319,13 @@ impl Application for PdfApp {
                 }
             }
             Message::ZoomIn => {
-                self.zoom_scale *= 1.25;
-                if self.zoom_scale > 4.0 { self.zoom_scale = 4.0; }
+                self.zoom_scale *= 1.2;
+                if self.zoom_scale > 10.0 { self.zoom_scale = 10.0; }
                 return self.render_current_page();
             }
             Message::ZoomOut => {
-                self.zoom_scale /= 1.25;
-                if self.zoom_scale < 0.25 { self.zoom_scale = 0.25; }
+                self.zoom_scale /= 1.2;
+                if self.zoom_scale < 0.1 { self.zoom_scale = 0.1; }
                 return self.render_current_page();
             }
             Message::FirstPage => {
@@ -588,10 +611,28 @@ impl Application for PdfApp {
                 }, Message::FontCaptured);
             }
             Message::FontCaptured(res) => {
-                if let Ok(Some(meta)) = res {
-                    self.captured_metadata = Some(meta);
-                } else if let Err(e) = res {
-                    self.error_msg = Some(format!("Font capture failed: {}", e));
+                match res {
+                    Ok(Some(meta)) => {
+                        self.captured_metadata = Some(meta.clone());
+                        if self.ui_mode == UIMode::Replace {
+                            // Instant Click-to-Redact
+                            self.undo_stack.push(PdfAction::Redact {
+                                page_num: self.current_page,
+                                x: meta.x,
+                                y: meta.y,
+                                w: meta.w,
+                                h: meta.h,
+                            });
+                            // Prepare for typing
+                            self.active_form_field = Some("REPLACE_ACTIVE".to_string());
+                            self.active_form_value = String::new();
+                            return self.render_current_page();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.error_msg = Some(format!("Font capture failed: {}", e));
+                    }
                 }
             }
             Message::Scrolled(viewport) => {
@@ -602,8 +643,17 @@ impl Application for PdfApp {
                     iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
                         self.modifiers = modifiers;
                     }
-                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key_code: iced::keyboard::KeyCode::Space, .. }) => {
-                        self.space_pressed = true;
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key_code, .. }) => {
+                        match key_code {
+                            iced::keyboard::KeyCode::Space => self.space_pressed = true,
+                            iced::keyboard::KeyCode::Plus | iced::keyboard::KeyCode::Equals | iced::keyboard::KeyCode::NumpadAdd if self.modifiers.control() => {
+                                return self.update(Message::ZoomIn);
+                            }
+                            iced::keyboard::KeyCode::Minus | iced::keyboard::KeyCode::NumpadSubtract if self.modifiers.control() => {
+                                return self.update(Message::ZoomOut);
+                            }
+                            _ => {}
+                        }
                     }
                     iced::Event::Keyboard(iced::keyboard::Event::KeyReleased { key_code: iced::keyboard::KeyCode::Space, .. }) => {
                         self.space_pressed = false;
@@ -613,12 +663,11 @@ impl Application for PdfApp {
                             match delta {
                                 iced::mouse::ScrollDelta::Lines { y, .. } | iced::mouse::ScrollDelta::Pixels { y, .. } => {
                                     if y > 0.0 {
-                                        self.zoom_scale *= 1.25;
-                                        if self.zoom_scale > 5.0 { self.zoom_scale = 5.0; }
+                                        self.zoom_scale *= 1.1;
                                     } else if y < 0.0 {
-                                        self.zoom_scale /= 1.25;
-                                        if self.zoom_scale < 0.25 { self.zoom_scale = 0.25; }
+                                        self.zoom_scale /= 1.1;
                                     }
+                                    self.zoom_scale = self.zoom_scale.clamp(0.1, 10.0);
                                     return self.render_current_page();
                                 }
                             }
@@ -642,8 +691,15 @@ impl Application for PdfApp {
                         let delta = position - self.cursor_position;
                         self.cursor_position = position;
                         
+                        if self.is_selecting {
+                            self.selection_end = Some(iced::Point::new(
+                                (self.cursor_position.x - 250.0) / self.zoom_scale,
+                                (self.cursor_position.y - 60.0) / self.zoom_scale
+                            ));
+                        }
+
                         // Handle Pro-Panning (Space + Left Drag, or Middle Drag)
-                        if (self.space_pressed && self.left_mouse_pressed) || self.middle_mouse_pressed {
+                        if (self.space_pressed && self.left_mouse_pressed && !self.is_selecting) || self.middle_mouse_pressed {
                              if let Some(viewport) = &self.scroll_viewport {
                                  let offset = viewport.absolute_offset();
                                  let new_offset_x = offset.x - delta.x;
@@ -665,12 +721,32 @@ impl Application for PdfApp {
                                 self.left_mouse_pressed = true;
                                 self.context_menu = None;
                                 
-                                if self.ui_mode == UIMode::Select {
-                                    // Rough translation of screen coords to page coords.
-                                    // Sidebar is 250px, Top menu is approx 60px.
+                                if self.ui_mode == UIMode::Redact {
+                                    self.is_selecting = true;
+                                    self.selection_start = Some(iced::Point::new(
+                                        (self.cursor_position.x - 250.0) / self.zoom_scale,
+                                        (self.cursor_position.y - 60.0) / self.zoom_scale
+                                    ));
+                                    self.selection_end = self.selection_start;
+                                    return Command::none();
+                                }
+                                
+                                if self.ui_mode == UIMode::Select || self.ui_mode == UIMode::Replace {
+                                    // Click detection for form fields
                                     let x = (self.cursor_position.x - 250.0) / self.zoom_scale;
                                     let y = (self.cursor_position.y - 60.0) / self.zoom_scale;
-                                    // Send Command to trigger CaptureFontAt
+                                    
+                                    if self.ui_mode == UIMode::Select {
+                                        for w in &self.detected_widgets {
+                                            if x >= w.x && x <= (w.x + w.w) && y >= w.y && y <= (w.y + w.h) {
+                                                self.active_form_field = Some(w.name.clone());
+                                                self.active_form_value = String::new();
+                                                return Command::none();
+                                            }
+                                        }
+                                    }
+
+                                    // Trigger Font Capture for both Select (Info) and Replace (Action)
                                     return Command::perform(async move { (x, y) }, |(x, y)| Message::CaptureFontAt(x, y));
                                 }
                             }
@@ -682,7 +758,10 @@ impl Application for PdfApp {
                     }
                     iced::Event::Mouse(iced::mouse::Event::ButtonReleased(button)) => {
                         match button {
-                            iced::mouse::Button::Left => self.left_mouse_pressed = false,
+                            iced::mouse::Button::Left => {
+                                self.left_mouse_pressed = false;
+                                self.is_selecting = false;
+                            }
                             iced::mouse::Button::Middle => self.middle_mouse_pressed = false,
                             _ => {}
                         }
@@ -690,24 +769,112 @@ impl Application for PdfApp {
                     _ => {}
                 }
             }
+            Message::SearchInputChanged(s) => {
+                self.search_query = s;
+                if self.search_query.is_empty() {
+                    self.search_hits.clear();
+                    return self.render_current_page();
+                }
+            }
+            Message::TriggerSearch => {
+                if !self.search_query.is_empty() {
+                    let tx = self.worker_tx.clone();
+                    let page_num = self.current_page;
+                    let needle = self.search_query.clone();
+                    return Command::perform(async move {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        let _ = tx.send(PdfWorkerCommand::SearchPage { page_num, needle, reply: reply_tx }).await;
+                        reply_rx.await.unwrap_or(Err("Worker channel closed".to_string()))
+                    }, Message::SearchResultsReceived);
+                }
+            }
+            Message::FormValueChanged(s) => {
+                self.active_form_value = s;
+                if let Some(ref field) = self.active_form_field {
+                    if field == "REPLACE_ACTIVE" {
+                        if let Some(ref meta) = self.captured_metadata {
+                            self.undo_stack.push(PdfAction::AddText {
+                                page_num: self.current_page,
+                                text: self.active_form_value.clone(),
+                                x: meta.x,
+                                y: meta.y,
+                                font: meta.font.clone(),
+                                size: meta.size,
+                                color_hex: "#000000".into(),
+                            });
+                            return self.render_current_page();
+                        }
+                    } else {
+                        self.undo_stack.push(PdfAction::FillForm {
+                            page_num: self.current_page,
+                            field_name: field.clone(),
+                            value: self.active_form_value.clone(),
+                        });
+                        return self.render_current_page();
+                    }
+                }
+            }
+            Message::SelectFormField(name) => {
+                self.active_form_field = Some(name);
+                self.active_form_value = String::new();
+            }
+            Message::SearchResultsReceived(res) => {
+                match res {
+                    Ok(hits) => {
+                        self.search_hits = hits;
+                        return self.render_current_page();
+                    }
+                    Err(e) => {
+                        self.error_msg = Some(format!("Search failed: {}", e));
+                    }
+                }
+            }
+            Message::ConfirmRedaction => {
+                if let (Some(s), Some(e)) = (self.selection_start, self.selection_end) {
+                    let x0 = s.x.min(e.x);
+                    let y0 = s.y.min(e.y);
+                    let w = (s.x - e.x).abs();
+                    let h = (s.y - e.y).abs();
+                    
+                    self.undo_stack.push(PdfAction::Redact { 
+                        page_num: self.current_page, 
+                        x: x0, 
+                        y: y0, 
+                        w, 
+                        h 
+                    });
+                    self.selection_start = None;
+                    self.selection_end = None;
+                    return self.render_current_page();
+                }
+            }
+            Message::ClearSelection => {
+                self.selection_start = None;
+                self.selection_end = None;
+            }
         }
         Command::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
-        if let Some(msg) = &self.error_msg {
-            return container(text(msg.clone()).size(30))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x()
-                .center_y()
-                .into();
-        }
-
         let content = if let Some(handle) = &self.rendered_image {
             Element::from(image(handle.clone()))
+        } else if let Some(msg) = &self.error_msg {
+            Element::from(
+                container(text(msg.clone()).size(20))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x()
+                    .center_y()
+            )
         } else {
-            Element::from(text("Loading..."))
+            Element::from(
+                container(text("No document loaded. Click 'Open' to start.").size(20))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x()
+                    .center_y()
+            )
         };
         
         macro_rules! top_btn {
@@ -774,7 +941,13 @@ impl Application for PdfApp {
                     .push(text(format!(" / {}", self.total_pages)))
                     .push(top_btn!("Next").on_press(Message::NextPage))
                     .push(top_btn!("Last").on_press(Message::LastPage))
-                    .push(text_input("Search...", "").width(Length::Fixed(120.0)).padding(2))
+                    .push(
+                        text_input("Search...", &self.search_query)
+                            .on_input(Message::SearchInputChanged)
+                            .on_submit(Message::TriggerSearch)
+                            .width(Length::Fixed(120.0))
+                            .padding(2)
+                    )
                 )
         ).padding(10).style(iced::theme::Container::Box);
 
@@ -800,21 +973,16 @@ impl Application for PdfApp {
             // Edit Tools
             .push(Column::new().spacing(5)
                 .push(side_btn!("Add Text").on_press(Message::AddAction(PdfAction::AddText { page_num: self.current_page, text: "Aerialist Pro".into(), x: 100.0, y: 100.0, font: "Helvetica".into(), size: 24.0, color_hex: "#FF0000".into() })))
-                .push(side_btn!("Replace Text").on_press(match &self.captured_metadata {
-                    Some(m) => Message::AddAction(PdfAction::ReplaceText {
-                        page_num: self.current_page,
-                        text: "Replaced!".into(),
-                        x: m.x,
-                        y: m.y,
-                        w: m.w,
-                        h: m.h,
-                        font: m.font.clone(),
-                        size: m.size,
-                        color_hex: "#000000".into(),
-                    }),
-                    None => Message::AddAction(PdfAction::ReplaceText { page_num: self.current_page, text: "New Value".into(), x: 100.0, y: 100.0, w: 200.0, h: 50.0, font: "Helvetica".into(), size: 12.0, color_hex: "#000000".into() }),
-                }))
-                .push(side_btn!("Redact (Blackout)").on_press(Message::AddAction(PdfAction::Redact { page_num: self.current_page, x: 150.0, y: 150.0, w: 200.0, h: 50.0 })))
+                .push(if self.ui_mode == UIMode::Replace {
+                    button(text("Replace Tool Active")).style(iced::theme::Button::Primary).width(Length::Fill).on_press(Message::SetUIMode(UIMode::Select))
+                } else {
+                    side_btn!("Replace Tool").on_press(Message::SetUIMode(UIMode::Replace))
+                })
+                .push(if self.ui_mode == UIMode::Redact {
+                    button(text("Redact Tool Active")).style(iced::theme::Button::Primary).width(Length::Fill).on_press(Message::SetUIMode(UIMode::Select))
+                } else {
+                    side_btn!("Redact (Blackout)").on_press(Message::SetUIMode(UIMode::Redact))
+                })
                 .push(side_btn!("Add Image").on_press(Message::AddAction(PdfAction::AddImage { page_num: self.current_page, path: std::path::PathBuf::from("logo.png"), x: 10.0, y: 10.0, w: 100.0, h: 100.0 })))
             )
             // Smart Property Bar
@@ -828,14 +996,14 @@ impl Application for PdfApp {
             .push({
                 let mut form_col = Column::new().spacing(5);
                 form_col = form_col.push(text("Forms & Signatures"));
+                if let Some(ref field) = self.active_form_field {
+                    form_col = form_col.push(text(format!("Filling: {}", field)).size(12));
+                    form_col = form_col.push(text_input("Enter value...", &self.active_form_value).on_input(Message::FormValueChanged).padding(5));
+                }
                 form_col = form_col.push(side_btn!("Draw Signature"));
                 form_col = form_col.push(side_btn!("Load Signature"));
                 for w in &self.detected_widgets {
-                    form_col = form_col.push(side_btn!(format!("Fill {}", w.name)).on_press(Message::AddAction(PdfAction::FillForm {
-                        page_num: self.current_page,
-                        field_name: w.name.clone(),
-                        value: "Filled by Aerialist".to_string(),
-                    })));
+                    form_col = form_col.push(side_btn!(format!("Select {}", w.name)).on_press(Message::SelectFormField(w.name.clone())));
                 }
                 form_col
             })
@@ -873,17 +1041,24 @@ impl Application for PdfApp {
                 thumb_col
             });
 
+        if self.selection_start.is_some() && self.ui_mode == UIMode::Redact {
+            side_menu_col = side_menu_col.push(
+                container(
+                    Column::new().spacing(10)
+                        .push(text("Selection Ready").size(14))
+                        .push(button(text("Confirm Redaction")).style(iced::theme::Button::Destructive).width(Length::Fill).on_press(Message::ConfirmRedaction))
+                        .push(button(text("Cancel")).style(iced::theme::Button::Secondary).width(Length::Fill).on_press(Message::ClearSelection))
+                ).padding(10).style(iced::theme::Container::Box)
+            );
+        }
+
         let side_menu = container(
             scrollable(side_menu_col)
         ).width(Length::Fixed(250.0)).padding(10).style(iced::theme::Container::Box);
 
         // ZONE 3: THE CANVAS
         let canvas = container(
-            scrollable(
-                container(content)
-                    .width(Length::Fill)
-                    .center_x()
-            )
+            scrollable(content)
             .id(self.canvas_scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .width(Length::Fill)
@@ -919,9 +1094,11 @@ impl PdfApp {
             .cloned()
             .collect();
         
+        let highlights = self.search_hits.clone();
+
         Command::perform(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
-            let _ = tx.send(PdfWorkerCommand::RenderPage { page_num, zoom, actions, reply: reply_tx }).await;
+            let _ = tx.send(PdfWorkerCommand::RenderPage { page_num, zoom, actions, highlights, reply: reply_tx }).await;
             reply_rx.await.unwrap_or(Err("Worker channel closed".to_string()))
         }, Message::PageRendered)
     }
@@ -943,7 +1120,7 @@ impl PdfApp {
             
         Command::perform(async move {
             let (reply_tx, reply_rx) = oneshot::channel();
-            let _ = tx.send(PdfWorkerCommand::RenderPage { page_num, zoom: 0.15, actions, reply: reply_tx }).await;
+            let _ = tx.send(PdfWorkerCommand::RenderPage { page_num, zoom: 0.15, actions, highlights: Vec::new(), reply: reply_tx }).await;
             let result = reply_rx.await.unwrap_or(Err("Worker channel closed".to_string()));
             (page_num, result)
         }, |(p, res)| Message::ThumbnailRendered(p, res))
